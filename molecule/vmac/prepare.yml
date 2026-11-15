@@ -67,13 +67,16 @@
         group: "root"
         mode: "0755"
 
-    - name: "Create health endpoint body"
+    - name: "Create health endpoint bodies"
       ansible.builtin.copy:
         content: "ok\n"
-        dest: "/var/www/molecule-health/health"
+        dest: "/var/www/molecule-health/{{ item }}"
         owner: "root"
         group: "root"
         mode: "0644"
+      loop:
+        - "health"
+        - "haproxy"
 
     # The http_health builtin check needs something that really answers 200.
     # A stdlib http.server under systemd is the fewest moving parts that works
@@ -111,3 +114,52 @@
       until: keepalived_health_probe.status | default(0) == 200
       retries: 15
       delay: 1
+
+    - name: "Create keepalived fixture directory"
+      ansible.builtin.file:
+        path: "/etc/keepalived"
+        state: directory
+        owner: "root"
+        group: "root"
+        mode: "0755"
+
+    - name: "Seed retired watchdog script"
+      ansible.builtin.copy:
+        dest: "/etc/keepalived/watchdog_retired.sh"
+        owner: "root"
+        group: "root"
+        mode: "0770"
+        content: |
+          #!/bin/sh
+          exit 0
+
+    - name: "Seed retired watchdog service"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/keepalived-watchdog@retired.service"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/true
+
+    - name: "Seed retired watchdog timer"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/keepalived-watchdog@retired.timer"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          [Timer]
+          OnActiveSec=1h
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: "Start retired watchdog timer"
+      ansible.builtin.systemd:
+        name: "keepalived-watchdog@retired.timer"
+        state: started
+        enabled: true
+        daemon_reload: true

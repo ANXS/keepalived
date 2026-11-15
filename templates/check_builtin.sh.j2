@@ -23,12 +23,25 @@ if ! dig +short +timeout=1 @127.0.0.1 {{ checks.dns_dig_host | default('localhos
 fi
 {% endif %}
 
-{% if checks.http_health | default(false) %}
-HTTP_CODE="$(curl --connect-timeout {{ checks.http_health_timeout | default(0.2) }} -s -o /dev/null -w "%{http_code}" {{ checks.http_health_url }} 2> /dev/null || true)"
-if [ "$HTTP_CODE" != "200" ] ; then
-    log "http check failed for {{ checks.http_health_url }} (got ${HTTP_CODE})"
+{# -L reports the final status after redirects. TLS options are per endpoint so
+   the same instance can gate on plain HTTP and an mTLS dependency. #}
+{% macro render_http_health_check(check) %}
+HTTP_CODE="$(curl --connect-timeout {{ check.timeout | default(0.2) | quote }}{{ ' -L' if check.follow_redirects | default(false) else '' }}{% if check.ca_cert | default('') %} --cacert {{ check.ca_cert | quote }}{% endif %}{% if check.client_cert | default('') %} --cert {{ check.client_cert | quote }}{% endif %}{% if check.client_key | default('') %} --key {{ check.client_key | quote }}{% endif %} -s -o /dev/null -w "%{http_code}" {{ check.url | quote }} 2> /dev/null || true)"
+if [ "$HTTP_CODE" != "{{ check.expected_status | default(200) }}" ] ; then
+    log "http check failed for {{ check.url }} (got ${HTTP_CODE})"
     exit 1
 fi
+{% endmacro %}
+
+{% if checks.http_health | default(false) %}
+{{ render_http_health_check({
+    'url': checks.http_health_url,
+    'timeout': checks.http_health_timeout | default(0.2),
+    'follow_redirects': checks.http_health_follow_redirects | default(false)
+}) }}
 {% endif %}
+{% for http_check in checks.http_health_checks | default([]) %}
+{{ render_http_health_check(http_check) }}
+{% endfor %}
 
 exit 0

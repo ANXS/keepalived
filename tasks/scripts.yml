@@ -1,4 +1,114 @@
 ---
+- name: "Resolve desired watchdog instances"
+  ansible.builtin.set_fact:
+    keepalived_watchdog_desired_names: []
+
+- name: "Record desired watchdog instances"
+  ansible.builtin.set_fact:
+    keepalived_watchdog_desired_names: >-
+      {{ keepalived_watchdog_desired_names + [item.name] }}
+  loop: "{{ keepalived_instances }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.watchdog_services | default([]) | length > 0
+
+- name: "Validate watchdog instance names"
+  ansible.builtin.assert:
+    that:
+      - item | length > 0
+      - item == item | basename
+      - item is match('^[A-Za-z0-9._-]+$')
+    fail_msg: "Watchdog instance names must be safe basenames, got {{ item }}."
+    quiet: true
+  loop: "{{ keepalived_watchdog_desired_names }}"
+
+- name: "Find watchdog timer units"
+  ansible.builtin.find:
+    paths: "/etc/systemd/system"
+    recurse: false
+    file_type: file
+    patterns: "keepalived-watchdog@*.timer"
+  register: keepalived_watchdog_timer_files
+
+- name: "Stop retired watchdog timers"
+  ansible.builtin.systemd:
+    name: "{{ item.path | basename }}"
+    state: stopped
+    enabled: false
+  loop: "{{ keepalived_watchdog_timer_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: >-
+    item.path | basename
+    | regex_replace('^keepalived-watchdog@', '')
+    | regex_replace('[.]timer$', '')
+    not in keepalived_watchdog_desired_names
+
+- name: "Find watchdog service units"
+  ansible.builtin.find:
+    paths: "/etc/systemd/system"
+    recurse: false
+    file_type: file
+    patterns: "keepalived-watchdog@*.service"
+  register: keepalived_watchdog_service_files
+
+- name: "Find watchdog scripts"
+  ansible.builtin.find:
+    paths: "{{ keepalived_conf_dir }}"
+    recurse: false
+    file_type: file
+    patterns: "watchdog_*.sh"
+  register: keepalived_watchdog_script_files
+
+- name: "Remove retired watchdog timer units"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ keepalived_watchdog_timer_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: >-
+    item.path | basename
+    | regex_replace('^keepalived-watchdog@', '')
+    | regex_replace('[.]timer$', '')
+    not in keepalived_watchdog_desired_names
+  register: keepalived_retired_watchdog_timers
+
+- name: "Remove retired watchdog service units"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ keepalived_watchdog_service_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: >-
+    item.path | basename
+    | regex_replace('^keepalived-watchdog@', '')
+    | regex_replace('[.]service$', '')
+    not in keepalived_watchdog_desired_names
+  register: keepalived_retired_watchdog_services
+
+- name: "Remove retired watchdog scripts"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ keepalived_watchdog_script_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: >-
+    item.path | basename
+    | regex_replace('^watchdog_', '')
+    | regex_replace('[.]sh$', '')
+    not in keepalived_watchdog_desired_names
+  register: keepalived_retired_watchdog_scripts
+
+- name: "Reload systemd after watchdog retirement"
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: >-
+    keepalived_retired_watchdog_timers.changed
+    or keepalived_retired_watchdog_services.changed
+
 - name: "Deploy notify scripts"
   ansible.builtin.template:
     src: "notify.sh.j2"

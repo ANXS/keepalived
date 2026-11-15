@@ -72,9 +72,11 @@ vmac_instances:
     check_rise: 2
     unicast_peers: "{{ vmac_peers }}"
     builtin_checks:
-      http_health: true
-      http_health_url: "http://127.0.0.1:8080/health"
-      http_health_timeout: 1
+      http_health_checks:
+        - url: "http://127.0.0.1:8080/health"
+          timeout: 1
+        - url: "http://127.0.0.1:8080/haproxy"
+          timeout: 1
     notify_actions:
       master:
         - "touch /var/run/keepalived/preempt_master_action"

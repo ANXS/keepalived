@@ -37,6 +37,21 @@ RENDERED_SCRIPTS = [
 ]
 
 
+def test_retired_watchdog_artifacts_are_removed(host):
+    paths = [
+        "/etc/keepalived/watchdog_retired.sh",
+        "/etc/systemd/system/keepalived-watchdog@retired.service",
+        "/etc/systemd/system/keepalived-watchdog@retired.timer",
+    ]
+    for path in paths:
+        assert not host.file(path).exists, path + " survived retirement"
+
+    enabled = host.run(
+        "systemctl is-enabled keepalived-watchdog@retired.timer"
+    )
+    assert enabled.rc != 0, "retired watchdog timer remains enabled"
+
+
 # --- helpers -------------------------------------------------------------
 
 
@@ -356,9 +371,24 @@ def test_builtin_check_runs_and_passes(host):
     """The rendered builtin check actually works, not just parses."""
     result = host.run("/etc/keepalived/check_builtin_preempt.sh")
     assert result.rc == 0, (
-        "builtin http_health check failed against a healthy endpoint:\n"
+        "builtin HTTP checks failed against healthy endpoints:\n"
         + result.stdout + result.stderr
     )
+
+
+def test_each_builtin_http_dependency_gates_eligibility(host):
+    """One failed endpoint fails the combined check while its peer is healthy."""
+    endpoint = "/var/www/molecule-health/haproxy"
+    disabled = endpoint + ".disabled"
+    host.run_expect([0], "mv %s %s", endpoint, disabled)
+    try:
+        result = host.run("/etc/keepalived/check_builtin_preempt.sh")
+        assert result.rc == 1, (
+            "combined HTTP check passed with one dependency missing:\n"
+            + result.stdout + result.stderr
+        )
+    finally:
+        host.run_expect([0], "mv %s %s", disabled, endpoint)
 
 
 def test_builtin_check_wired_as_tracked_script(host):

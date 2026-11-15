@@ -5,6 +5,14 @@
 - name: "Deploy keepalived scripts"
   ansible.builtin.include_tasks: "scripts.yml"
 
+- name: "Verify built-in check scripts"
+  ansible.builtin.include_tasks: "verify.yml"
+  when: >-
+    keepalived_instances
+    | selectattr('builtin_checks', 'defined')
+    | selectattr('builtin_checks')
+    | list | length > 0
+
 - name: "Render keepalived configuration"
   ansible.builtin.include_tasks: "config.yml"
 

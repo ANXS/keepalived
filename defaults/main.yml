@@ -56,15 +56,30 @@ keepalived_instances: []
 
 # user-provided scripts to deploy
 keepalived_check_scripts: []
+
+# Exit codes of the rendered built-in check scripts are always reported. Set
+# true to additionally fail the play when one does not pass -- useful when
+# wiring a built-in into check_script for the first time, since tracking a
+# check whose dependencies are unmet puts the instance straight into FAULT.
+keepalived_require_builtin_checks_pass: false
 # Example:
 #   - src: "templates/check_dns.sh.j2"
 #     dest: "/etc/keepalived/check_dns.sh"
 
-# built-in check components (opt-in, per instance)
-# set these on individual instances:
+# Built-in check components are opt-in per instance. The legacy
+# http_health scalar remains supported; http_health_checks gates on every
+# endpoint and accepts timeout, follow_redirects, expected_status, ca_cert,
+# client_cert, and client_key per entry.
 #   builtin_checks:
 #     dns_dig: true
 #     dns_dig_host: "example.com"
-#     http_health: true
-#     http_health_url: "http://localhost:8080/health"
-#     http_health_timeout: 0.2
+#     http_health_checks:
+#       - url: "http://localhost:8080/"
+#         follow_redirects: true
+#       - url: "https://localhost:8443/health"
+#         ca_cert: "/etc/ssl/private/ca.crt"
+#         client_cert: "/etc/ssl/private/client.crt"
+#         client_key: "/etc/ssl/private/client.key"
+#   # builtin_checks only renders check_builtin_<name>.sh. Name that script in
+#   # check_script to make keepalived track it.
+#   check_script: "/etc/keepalived/check_builtin_<name>.sh"

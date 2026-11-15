@@ -1,0 +1,86 @@
+---
+# Runs each rendered built-in check and reports its exit code.
+#
+# Rendering a check script does not make keepalived run it: keepalived only
+# executes the script named by `check_script` (via the maintenance wrapper when
+# `maint_file` is set). An instance that declares `builtin_checks` without
+# `check_script` therefore gets a health check on disk that is never executed,
+# and nothing in the running system distinguishes that from a check that always
+# passes.
+#
+# This stage closes the gap by exercising the script directly. It runs before
+# config.yml so the verdict is known before a configuration that tracks the
+# script is rendered.
+#
+# Reporting is unconditional and read-only. Enforcement is opt-in via
+# keepalived_require_builtin_checks_pass, because a host whose dependency is
+# genuinely down should not be blocked from converging.
+#
+# The instance selection must match scripts.yml's render condition exactly.
+# `builtin_checks: {}` is declared-but-empty: scripts.yml renders nothing for
+# it, so selecting on `defined` alone would execute a path that was never
+# written and report a failure that is an artifact of this stage.
+
+- name: "Verify | Select instances with built-in checks"
+  ansible.builtin.set_fact:
+    _keepalived_builtin_instances: >-
+      {{ keepalived_instances
+         | selectattr('builtin_checks', 'defined')
+         | selectattr('builtin_checks')
+         | list }}
+
+- name: "Verify | Inspect maintenance flags"
+  ansible.builtin.stat:
+    path: "{{ item.maint_file }}"
+  loop: "{{ _keepalived_builtin_instances }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.maint_file | default('') != ''
+  changed_when: false
+  register: _keepalived_maint_flags
+
+# failed_when false, not ignore_errors: a non-zero exit is the measurement, so
+# it must not be reported as a task failure.
+- name: "Verify | Run the built-in check scripts"
+  ansible.builtin.command:
+    argv:
+      - "{{ keepalived_conf_dir }}/check_builtin_{{ item.name }}.sh"
+  loop: "{{ _keepalived_builtin_instances }}"
+  loop_control:
+    label: "check_builtin_{{ item.name }}.sh"
+  changed_when: false
+  failed_when: false
+  register: _keepalived_builtin_results
+
+# A script exits 1 when its maintenance flag is present, which is correct
+# behaviour rather than a failing dependency. Reporting the flag alongside the
+# exit code is what makes the two distinguishable.
+- name: "Verify | Report built-in check results"
+  ansible.builtin.debug:
+    msg: >-
+      check_builtin_{{ item.0.name }}.sh exited {{ item.1.rc }}
+      ({{ 'PASS' if item.1.rc == 0 else 'FAIL' }});
+      tracked by keepalived:
+      {{ 'yes' if (item.0.check_script | default('')) | length > 0 else
+         'NO -- rendered but never executed' }};
+      maintenance flag present:
+      {{ (_keepalived_maint_flags.results | default([]))
+         | selectattr('item.name', 'equalto', item.0.name)
+         | map(attribute='stat.exists') | first | default(false) }};
+      stderr: {{ item.1.stderr | default('') | trim | default('(none)', true) }}
+  loop: "{{ _keepalived_builtin_instances | zip(_keepalived_builtin_results.results) | list }}"
+  loop_control:
+    label: "check_builtin_{{ item.0.name }}.sh"
+
+- name: "Verify | Require built-in checks to pass"
+  ansible.builtin.assert:
+    that:
+      - item.1.rc == 0
+    fail_msg: >-
+      check_builtin_{{ item.0.name }}.sh exited {{ item.1.rc }}. Its
+      dependencies are not satisfied on this host, so tracking it would put
+      this instance into FAULT. stderr: {{ item.1.stderr | default('') | trim }}
+  loop: "{{ _keepalived_builtin_instances | zip(_keepalived_builtin_results.results) | list }}"
+  loop_control:
+    label: "check_builtin_{{ item.0.name }}.sh"
+  when: keepalived_require_builtin_checks_pass | bool
