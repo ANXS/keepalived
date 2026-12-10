@@ -1,36 +1,77 @@
 #!/bin/bash
 # {{ ansible_managed }}
-# built-in check script for VRRP instance {{ item.name }}
 
 set -e
 
+{% set checks = item.builtin_checks | default({}) %}
+# Failure reporting shares the eligibility deadline and must fail open.
 log() {
-    echo "$*" | systemd-cat -p info -t keepalived_{{ item.name }}
+    printf '%s\n' "$*" | timeout -k 0.02s 0.05s systemd-cat -p info -t {{ ('keepalived_' + item.name) | quote }} || true
 }
 
+{% if checks.dns_dig | default(false) or checks.http_health | default(false) or checks.http_health_checks | default([]) %}
+record_check() {
+    local started="$1" target="$2" result="$3" reason="$4" details="$5"
+    local elapsed_ms
+    elapsed_ms=$(( (${EPOCHREALTIME/./} - started) / 1000 ))
+    if [[ "$result" != "ok" ]] || (( elapsed_ms >= {{ checks.slow_check_ms | default(200) | int }} )); then
+        log "check=$target result=$result reason=$reason elapsed_ms=$elapsed_ms $details"
+    fi
+}
+
+{% endif %}
 {% if item.maint_file | default('') != '' %}
-if [ -e "{{ item.maint_file }}" ] ; then
+if [[ -e {{ item.maint_file | quote }} ]]; then
     log "maintenance mode active"
     exit 1
 fi
 {% endif %}
 
-{% set checks = item.builtin_checks | default({}) %}
 {% if checks.dns_dig | default(false) %}
-if ! dig +short +timeout=1 @127.0.0.1 {{ checks.dns_dig_host | default('localhost') }} > /dev/null 2>&1 ; then
-    log "dns check failed for {{ checks.dns_dig_host | default('localhost') }}"
+{% set dns_target = checks.dns_dig_host | default('localhost') %}
+# dig can exit zero on NXDOMAIN and prints transport diagnostics to stdout.
+# Only a non-comment answer qualifies the member.
+started="${EPOCHREALTIME/./}"
+if dns_answer="$(timeout -k 0.05s {{ (checks.dns_dig_max_time | default(checks.dns_dig_timeout | default(1)) | string + 's') | quote }} \
+    dig +short -t {{ checks.dns_dig_type | default('A') | string | upper | quote }} +timeout={{ checks.dns_dig_timeout | default(1) | quote }} +tries=1 @127.0.0.1 {{ dns_target | quote }} 2>/dev/null)"; then
+    if ! grep -q '^[^;[:space:]]' <<< "$dns_answer"; then
+        record_check "$started" dns failed no_answer {{ ('name=' + dns_target) | quote }}
+        exit 1
+    fi
+else
+    status=$?
+    reason=dig_error
+    if [[ "$status" == 124 || "$status" == 137 ]]; then
+        reason=deadline
+    fi
+    record_check "$started" dns failed "$reason" {{ ('name=' + dns_target) | quote }}" exit_status=$status"
     exit 1
 fi
+record_check "$started" dns ok success {{ ('name=' + dns_target) | quote }}
 {% endif %}
 
-{# -L reports the final status after redirects. TLS options are per endpoint so
-   the same instance can gate on plain HTTP and an mTLS dependency. #}
 {% macro render_http_health_check(check) %}
-HTTP_CODE="$(curl --connect-timeout {{ check.timeout | default(0.2) | quote }}{{ ' -L' if check.follow_redirects | default(false) else '' }}{% if check.ca_cert | default('') %} --cacert {{ check.ca_cert | quote }}{% endif %}{% if check.client_cert | default('') %} --cert {{ check.client_cert | quote }}{% endif %}{% if check.client_key | default('') %} --key {{ check.client_key | quote }}{% endif %} -s -o /dev/null -w "%{http_code}" {{ check.url | quote }} 2> /dev/null || true)"
-if [ "$HTTP_CODE" != "{{ check.expected_status | default(200) }}" ] ; then
-    log "http check failed for {{ check.url }} (got ${HTTP_CODE})"
+{% set expected_status = check.expected_status | default(200) | string %}
+{% set target = ('url=' + check.url) | quote %}
+started="${EPOCHREALTIME/./}"
+# An HTTP status can arrive before curl times out reading the body.
+if http_code="$(curl --disable --connect-timeout {{ check.connect_timeout | default(check.timeout | default(0.2)) | quote }} \
+    --max-time {{ check.max_time | default(0.5) | quote }}{% if check.resolve | default('') %} --resolve {{ check.resolve | quote }} --noproxy '*'{% endif %}{{ ' -L' if check.follow_redirects | default(false) else '' }}{% if check.ca_cert | default('') %} --cacert {{ check.ca_cert | quote }}{% endif %}{% if check.client_cert | default('') %} --cert {{ check.client_cert | quote }}{% endif %}{% if check.client_key | default('') %} --key {{ check.client_key | quote }}{% endif %} \
+    -s -o /dev/null -w "%{http_code}" -- {{ check.url | quote }} 2>/dev/null)"; then
+    if [[ "$http_code" != {{ expected_status | quote }} ]]; then
+        record_check "$started" http failed unexpected_status {{ target }}" status=$http_code expected={{ expected_status }}"
+        exit 1
+    fi
+else
+    status=$?
+    reason=curl_error
+    if [[ "$status" == 28 ]]; then
+        reason=deadline
+    fi
+    record_check "$started" http failed "$reason" {{ target }}" exit_status=$status status=$http_code"
     exit 1
 fi
+record_check "$started" http ok success {{ target }}" status=$http_code"
 {% endmacro %}
 
 {% if checks.http_health | default(false) %}

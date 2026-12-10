@@ -26,6 +26,65 @@
   loop_control:
     label: "{{ item.name }}"
 
+# dns_dig_type is rendered into the dig invocation, and dig rejects a type it
+# does not know, so a typo becomes a check that can never pass -- a permanent
+# FAULT on every host that converged it. Refuse it here instead, before the
+# script is rendered or tracked.
+- name: "Require a known record type where a built-in DNS check is enabled"
+  ansible.builtin.assert:
+    that:
+      - item.builtin_checks.dns_dig_type | default('A') | string | upper
+        in keepalived_dns_dig_allowed_types
+    fail_msg: >-
+      instance {{ item.name }} asks for dns_dig_type
+      '{{ item.builtin_checks.dns_dig_type | default('A') }}', which is not in
+      keepalived_dns_dig_allowed_types
+      ({{ keepalived_dns_dig_allowed_types | join(', ') }}).
+  loop: >-
+    {{ keepalived_instances
+       | selectattr('builtin_checks', 'defined')
+       | selectattr('builtin_checks')
+       | selectattr('builtin_checks.dns_dig', 'defined')
+       | selectattr('builtin_checks.dns_dig')
+       | list }}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Validate built-in DNS deadlines"
+  ansible.builtin.assert:
+    that:
+      - item.builtin_checks.dns_dig_max_time is number
+      - item.builtin_checks.dns_dig_max_time is not boolean
+      - item.builtin_checks.dns_dig_max_time | string is match('^[0-9]+([.][0-9]+)?$')
+      - item.builtin_checks.dns_dig_max_time | float > 0
+    fail_msg: "Instance {{ item.name }} requires a positive dns_dig_max_time in seconds."
+  loop: >-
+    {{ keepalived_instances
+       | selectattr('builtin_checks', 'defined')
+       | selectattr('builtin_checks.dns_dig_max_time', 'defined')
+       | list }}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Validate built-in HTTP deadlines"
+  ansible.builtin.assert:
+    that:
+      - item.1.connect_timeout is not defined or
+        (item.1.connect_timeout is number and item.1.connect_timeout is not boolean and
+         item.1.connect_timeout | string is match('^[0-9]+([.][0-9]+)?$') and item.1.connect_timeout | float > 0)
+      - item.1.max_time is not defined or
+        (item.1.max_time is number and item.1.max_time is not boolean and
+         item.1.max_time | string is match('^[0-9]+([.][0-9]+)?$') and item.1.max_time | float > 0)
+    fail_msg: "Instance {{ item.0.name }} requires positive connect_timeout and max_time values in seconds."
+  loop: >-
+    {{ keepalived_instances
+       | selectattr('builtin_checks', 'defined')
+       | selectattr('builtin_checks.http_health_checks', 'defined')
+       | subelements('builtin_checks.http_health_checks')
+       | list }}
+  loop_control:
+    label: "{{ item.0.name }}"
+
 - name: "Install nftables for virtual MAC quieting"
   ansible.builtin.apt:
     pkg: "nftables"

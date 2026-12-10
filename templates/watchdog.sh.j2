@@ -5,9 +5,21 @@
 
 set -e
 
+# Bounded and non-fatal: logging must not outlive or mask the reconciliation
+# it reports, and under `set -e` a blocked journal would abort the run.
 log() {
-    echo "$*" | systemd-cat -p info -t keepalived_watchdog_{{ item.name }}
+    printf '%s\n' "$*" | timeout 1 systemd-cat -p info -t keepalived_watchdog_{{ item.name }} || true
 }
+
+{% if item.maint_file | default('') != '' %}
+# Maintenance drains a host deliberately. The health check already refuses
+# while this marker exists; without the same check here the watchdog would
+# restart whatever an operator just stopped.
+if [ -e "{{ item.maint_file }}" ] ; then
+    log "maintenance mode active, skipping"
+    exit 0
+fi
+{% endif %}
 
 STATE_FILE="{{ keepalived_state_dir }}/{{ item.name }}"
 SETTLE_WAIT="{{ item.watchdog_settle | default(10) }}"
@@ -20,6 +32,40 @@ fi
 VRRP_STATE="$(cat "$STATE_FILE")"
 
 {% for svc in item.watchdog_services | default([]) %}
+{#  A managed unit is reconciled with systemctl. An entry carrying
+    status_command instead is anything systemd does not own -- a container, a
+    script with admission guards -- and supplies its own verbs. start_command
+    is NOT a bare container start: it is whatever enforces that service's own
+    preconditions, so the watchdog cannot bring something up that the
+    transition path would have refused. #}
+{% if svc.status_command | default('') != '' %}
+SVC_NAME="{{ svc.name }}"
+if {{ svc.status_command }} > /dev/null 2>&1 ; then
+    SVC_ACTIVE=yes
+else
+    SVC_ACTIVE=no
+fi
+
+{% if svc.start_command | default('') != '' %}
+if [ "$VRRP_STATE" == "leader" ] && [ "$SVC_ACTIVE" != "yes" ] ; then
+    sleep "$SETTLE_WAIT"
+    if ! {{ svc.status_command }} > /dev/null 2>&1 ; then
+        log "starting $SVC_NAME (expected running for leader)"
+        {{ svc.start_command }} || log "start failed for $SVC_NAME"
+    fi
+fi
+{% endif %}
+
+{% if svc.stop_command | default('') != '' %}
+if [ "$VRRP_STATE" == "failover" ] && [ "$SVC_ACTIVE" == "yes" ] ; then
+    sleep "$SETTLE_WAIT"
+    if {{ svc.status_command }} > /dev/null 2>&1 ; then
+        log "stopping $SVC_NAME (expected stopped for failover)"
+        {{ svc.stop_command }} || log "stop failed for $SVC_NAME"
+    fi
+fi
+{% endif %}
+{% else %}
 SVC_NAME="{{ svc.name }}"
 SVC_STATUS="$(systemctl is-active "$SVC_NAME" 2> /dev/null || true)"
 
@@ -41,6 +87,7 @@ if [ "$VRRP_STATE" == "failover" ] && [ "$SVC_STATUS" == "active" ] ; then
         systemctl stop "$SVC_NAME"
     fi
 fi
+{% endif %}
 {% endif %}
 
 {% endfor %}

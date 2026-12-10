@@ -1,5 +1,8 @@
 """Testinfra tests for anxs-keepalived role."""
+import os
 import time
+
+import testinfra
 
 
 # --- Phase 5: Basic convergence tests ---
@@ -118,18 +121,29 @@ def test_sysctl_nonlocal_bind(host):
 
 
 def _has_vip(host):
-    """Check if VIP 172.28.0.10 is present on any interface."""
-    ip_output = host.check_output("ip addr show")
-    return "172.28.0.10" in ip_output
+    return bool(host.check_output("ip -o -4 addr show to 172.28.0.10/32"))
 
 
-def _wait_for_vip(host, expected, timeout=15):
-    """Wait for VIP presence to match expected state."""
-    for _ in range(timeout):
-        if _has_vip(host) == expected:
+def _wait_until(condition, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
             return True
-        time.sleep(1)
-    return _has_vip(host) == expected
+        time.sleep(0.25)
+    return condition()
+
+
+def _reports_state(host, expected):
+    state = host.file("/var/run/keepalived/test")
+    return state.exists and state.content_string.strip() == expected
+
+
+def _cluster_diagnostics(*hosts):
+    return "\n".join(host.check_output(
+        "hostname; ip -o -4 addr show to 172.28.0.10/32; "
+        "cat /var/run/keepalived/test; "
+        "journalctl -u keepalived.service --no-pager -n 24"
+    ) for host in hosts)
 
 
 def test_vip_initial_convergence(host):
@@ -156,37 +170,50 @@ def test_state_file_written(host):
             "node without VIP state file should say 'failover'"
 
 
-def test_maintenance_mode_failover(host):
-    """Non-preemptive failover retains the healthy backup after recovery."""
-    if not _has_vip(host):
-        # only run this test on the actually elected master
-        return
+def test_maintenance_mode_failover(pytestconfig):
+    """Both peers retain the VIP after the drained peer recovers."""
+    inventory = (pytestconfig.getoption("--ansible-inventory")
+                 or os.environ.get("MOLECULE_INVENTORY_FILE"))
+    assert inventory, "the failover test requires the Molecule inventory"
+    first, second = testinfra.get_hosts(
+        ["ansible://keepalived_nodes"], ansible_inventory=inventory
+    )
+    assert _wait_until(lambda: _has_vip(first) != _has_vip(second)), (
+        "exactly one peer must own the VIP before the test\n"
+        + _cluster_diagnostics(first, second)
+    )
+    owner, backup = (first, second) if _has_vip(first) else (second, first)
 
-    # enter maintenance mode
-    host.run("touch /var/cache/keepalived-maint")
+    for drained, peer in ((owner, backup), (backup, owner)):
+        def peer_owns_vip():
+            return _has_vip(peer) and not _has_vip(drained)
 
-    # wait for check to fail (fall=2, interval=1 -> ~3s) + transition
-    assert _wait_for_vip(host, False, timeout=15), \
-        "VIP should leave master after maint file touched"
+        try:
+            drained.check_output("touch /var/cache/keepalived-maint")
+            assert _wait_until(
+                lambda: peer_owns_vip() and _reports_state(drained, "error")
+            ), (
+                "the peer must take the VIP while the former owner is in FAULT\n"
+                + _cluster_diagnostics(drained, peer)
+            )
+        finally:
+            drained.check_output("rm -f /var/cache/keepalived-maint")
 
-    # recover the higher-priority node, then wait beyond check recovery.
-    host.run("rm -f /var/cache/keepalived-maint")
-    time.sleep(10)
+        assert _wait_until(
+            lambda: peer_owns_vip() and _reports_state(drained, "failover")
+        ), (
+            "the former owner must recover to BACKUP while the peer owns the VIP\n"
+            + _cluster_diagnostics(drained, peer)
+        )
 
-    assert not _has_vip(host), \
-        "recovered higher-priority node must not preempt the healthy master"
-
-
-def test_recovered_former_master_stays_backup(host):
-    """The recovered former master remains backup after the failover cycle."""
-    if _has_vip(host):
-        # only inspect the node that does not own the VIP
-        return
-
-    state_file = host.file("/var/run/keepalived/test")
-    assert state_file.exists
-    assert state_file.content_string.strip() == "failover", \
-        "node without VIP should remain in failover state"
+        # Observe a full master-down interval at the fixture's one-second advert rate.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            assert peer_owns_vip(), (
+                "the recovered peer took the VIP after reaching BACKUP\n"
+                + _cluster_diagnostics(drained, peer)
+            )
+            time.sleep(0.25)
 
 
 def test_check_wrapper_maint_logic(host):
@@ -206,29 +233,51 @@ def test_check_wrapper_maint_logic(host):
 
 # --- Shellcheck: lint rendered scripts ---
 
-RENDERED_SCRIPTS = [
-    "/etc/keepalived/notify_test.sh",
-    "/etc/keepalived/check_wrapper_test.sh",
-]
+def _rendered_scripts(host):
+    """Every shell script the role put on this host, discovered not listed.
 
-
-def test_shellcheck_notify_script(host):
-    """notify script passes shellcheck."""
-    result = host.run("shellcheck -S warning /etc/keepalived/notify_test.sh")
-    assert result.rc == 0, (
-        "shellcheck failed on notify_test.sh:\n" + result.stdout + result.stderr
+    A hand-maintained list rots silently: a newly rendered script is simply
+    never linted while the list still reads as coverage. This scenario had
+    both a dead list and two per-script tests, and `keepalived-status.sh` --
+    rendered unconditionally -- was linted by neither.
+    """
+    found = host.run("ls -1 /etc/keepalived/*.sh")
+    if found.rc != 0:
+        return []
+    return sorted(
+        line.strip() for line in found.stdout.splitlines() if line.strip()
     )
 
 
-def test_shellcheck_check_wrapper(host):
-    """check wrapper passes shellcheck."""
-    result = host.run(
-        "shellcheck -S warning /etc/keepalived/check_wrapper_test.sh"
+def test_rendered_scripts_were_discovered(host):
+    """Guard the discovery, which would otherwise lint nothing and pass.
+
+    Named requirements as well as a non-empty check: a glob that finds SOME
+    files but has stopped finding the ones this scenario renders would
+    otherwise look healthy.
+    """
+    scripts = _rendered_scripts(host)
+    assert scripts, (
+        "no /etc/keepalived/*.sh found -- either the role's script paths "
+        "moved or the discovery is broken, and this scenario is linting "
+        "nothing at all"
     )
-    assert result.rc == 0, (
-        "shellcheck failed on check_wrapper_test.sh:\n"
-        + result.stdout + result.stderr
-    )
+    for required in ("notify_test.sh", "check_wrapper_test.sh",
+                     "keepalived-status.sh"):
+        assert any(s.endswith("/" + required) for s in scripts), (
+            f"{required} is not among the discovered scripts {scripts} -- "
+            "the role stopped rendering it, or it moved"
+        )
+
+
+def test_shellcheck_rendered_scripts(host):
+    """EVERY rendered script passes shellcheck, not an enumerated subset."""
+    for script in _rendered_scripts(host):
+        result = host.run("shellcheck -S warning %s", script)
+        assert result.rc == 0, (
+            f"shellcheck failed on {script}:\n"
+            + result.stdout + result.stderr
+        )
 
 
 # --- Script functionality tests ---

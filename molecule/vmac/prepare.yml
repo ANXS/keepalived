@@ -12,11 +12,14 @@
       ansible.builtin.apt:
         pkg:
           # shellcheck lints the rendered scripts, curl backs the http_health
-          # builtin check, iputils-ping probes the VIP from the peer node,
-          # tcpdump watches the peer's uplink for frames sourced from the
-          # virtual MAC.
+          # builtin check, dnsutils provides the dig the dns_dig builtin check
+          # runs, dnsmasq-base is the fixture resolver that check queries,
+          # iputils-ping probes the VIP from the peer node, tcpdump watches
+          # the peer's uplink for frames sourced from the virtual MAC.
           - "shellcheck"
           - "curl"
+          - "dnsutils"
+          - "dnsmasq-base"
           - "iputils-ping"
           - "tcpdump"
         state: present
@@ -77,10 +80,36 @@
       loop:
         - "health"
         - "haproxy"
+        - "bounded"
 
-    # The http_health builtin check needs something that really answers 200.
-    # A stdlib http.server under systemd is the fewest moving parts that works
-    # identically on every distro in the matrix.
+    - name: "Install HTTP health fixture"
+      ansible.builtin.copy:
+        dest: "/var/www/molecule-health.py"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          from functools import partial
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from threading import Event
+
+          class HealthHandler(SimpleHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path != "/bounded" or not Path("/run/molecule-health-stall").exists():
+                      super().do_GET()
+                      return
+
+                  self.send_response(200)
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"o")
+                  self.wfile.flush()
+                  Event().wait(30)
+
+          handler = partial(HealthHandler, directory="/var/www/molecule-health")
+          ThreadingHTTPServer(("127.0.0.1", 8080), handler).serve_forever()
+
     - name: "Install health endpoint unit"
       ansible.builtin.copy:
         dest: "/etc/systemd/system/molecule-health.service"
@@ -93,7 +122,7 @@
           After=network.target
 
           [Service]
-          ExecStart=/usr/bin/python3 -m http.server 8080 --directory /var/www/molecule-health
+          ExecStart=/usr/bin/python3 /var/www/molecule-health.py
           Restart=always
 
           [Install]
@@ -114,6 +143,154 @@
       until: keepalived_health_probe.status | default(0) == 200
       retries: 15
       delay: 1
+
+    # The dns_dig builtin check digs 127.0.0.1, so the scenario has to bring
+    # its own resolver. dnsmasq-base ships no service unit, so this fixture
+    # owns the lifecycle rather than racing a distro default for port 53.
+    #
+    # The config MUST live at the stock paths. An AppArmor profile for
+    # /usr/sbin/dnsmasq on the container host applies to the binary even in a
+    # privileged container, and it permits reading /etc/dnsmasq.conf and
+    # /etc/dnsmasq.d only -- anywhere else dnsmasq exits with "cannot read
+    # ...: Permission denied" on a root-owned world-readable file.
+    - name: "Create fixture resolver record directory"
+      ansible.builtin.file:
+        path: "/etc/dnsmasq.d"
+        state: directory
+        owner: "root"
+        group: "root"
+        mode: "0755"
+
+    - name: "Install fixture resolver config"
+      ansible.builtin.copy:
+        dest: "/etc/dnsmasq.conf"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          listen-address=127.0.0.1
+          bind-interfaces
+          no-resolv
+          no-hosts
+          # Logs to stderr, and no pid file, because systemd owns this process.
+          log-facility=-
+          pid-file=
+          # Authoritative for the test zone and forwarding nothing, so a name
+          # in it with no record here answers NXDOMAIN instead of going
+          # upstream. That is what lets a test ask for a name this resolver
+          # does not serve and still get a REPLY -- which is the case an
+          # exit-status-only DNS check cannot distinguish from success.
+          local=/molecule.test/
+          # The *.conf form is a whitelist. A bare ".conf" would mean the
+          # opposite: skip files with that extension.
+          conf-dir=/etc/dnsmasq.d,*.conf
+
+    # One file per record, under conf-dir, so a test can move a record aside
+    # and restart the resolver, leaving it up but serving nothing for that
+    # name. The two names are deliberately single-type: the A name has no TXT
+    # and the TXT name has no A, so a check that queried the wrong type would
+    # get an empty answer rather than an accidental pass.
+    - name: "Install fixture resolver A record"
+      ansible.builtin.copy:
+        dest: "/etc/dnsmasq.d/molecule-served.conf"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          address=/vip-check.molecule.test/127.0.0.2
+
+    - name: "Install fixture resolver TXT record"
+      ansible.builtin.copy:
+        dest: "/etc/dnsmasq.d/molecule-served-txt.conf"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          txt-record=canary-check.molecule.test,healthy
+
+    - name: "Install fixture resolver unit"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/molecule-dns.service"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=molecule fixture resolver
+          After=network.target
+
+          [Service]
+          ExecStart=/usr/sbin/dnsmasq -k --conf-file=/etc/dnsmasq.conf
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: "Start fixture resolver"
+      ansible.builtin.systemd:
+        name: "molecule-dns.service"
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    # dig reports "no servers could be reached" on STDOUT, so output alone
+    # does not mean an answer arrived: the query has to have succeeded too.
+    - name: "Wait for the fixture resolver to answer for the check names"
+      ansible.builtin.command:
+        argv:
+          - "dig"
+          - "+short"
+          - "-t"
+          - "{{ item.type }}"
+          - "+timeout=1"
+          - "+tries=1"
+          - "@127.0.0.1"
+          - "{{ item.name }}"
+      register: keepalived_dns_probe
+      until: >-
+        keepalived_dns_probe.rc == 0
+        and (keepalived_dns_probe.stdout | default('') | trim | length) > 0
+      retries: 15
+      delay: 1
+      changed_when: false
+      failed_when: false
+      loop:
+        - type: "A"
+          name: "vip-check.molecule.test"
+        - type: "TXT"
+          name: "canary-check.molecule.test"
+      loop_control:
+        label: "{{ item.type }} {{ item.name }}"
+
+    - name: "Collect fixture resolver diagnostics"
+      ansible.builtin.command:
+        argv:
+          - "journalctl"
+          - "--no-pager"
+          - "-u"
+          - "molecule-dns.service"
+          - "-n"
+          - "50"
+      register: keepalived_dns_journal
+      changed_when: false
+      failed_when: false
+      when: >-
+        keepalived_dns_probe.results
+        | rejectattr('rc', 'equalto', 0) | list | length > 0
+
+    - name: "Require the fixture resolver to serve both check names"
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - (item.stdout | trim | length) > 0
+        fail_msg: >-
+          the fixture resolver is not answering {{ item.item.type }} for
+          {{ item.item.name }}: dig rc={{ item.rc }}
+          out={{ item.stdout | default('') | trim }}
+          journal={{ keepalived_dns_journal.stdout | default('(not collected)') }}
+      loop: "{{ keepalived_dns_probe.results }}"
+      loop_control:
+        label: "{{ item.item.type }} {{ item.item.name }}"
 
     - name: "Create keepalived fixture directory"
       ansible.builtin.file:
@@ -162,4 +339,32 @@
         name: "keepalived-watchdog@retired.timer"
         state: started
         enabled: true
+        daemon_reload: true
+
+    # The unit a DEPLOYED watchdog reconciles. Inert and idempotent, because
+    # the role enables the watchdog timer and it may fire at any point during
+    # the run; the tests drive the script directly rather than waiting on it.
+    - name: "Install watchdog subject service"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/keepalived-watchdog-subject.service"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Watchdog reconciliation subject
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/touch /var/run/keepalived-watchdog-subject-started
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: "Register watchdog subject service"
+      ansible.builtin.systemd:
+        name: "keepalived-watchdog-subject.service"
+        state: stopped
+        enabled: false
         daemon_reload: true
