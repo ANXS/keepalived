@@ -19,6 +19,22 @@ vmac_bad_instances: >-
   {{ [vmac_instances[0] | combine({'garp_master_refresh': 'bogus'})]
      + vmac_instances[1:] }}
 
+# Picked out by name, not by index: the list below is only ever appended to,
+# and other files in this scenario index it positionally.
+vmac_typed_instance: >-
+  {{ vmac_instances | selectattr('name', 'equalto', 'typed') | first }}
+
+# A record type dig does not know, which the role must refuse before it
+# renders the dig command. builtin_checks is rebuilt rather than replaced:
+# combine() is shallow, and replacing it would drop dns_dig, which is the key
+# the role selects instances on -- the gate would then skip this instance and
+# the test would pass without anything having been refused.
+vmac_bad_dns_type_instances: >-
+  {{ vmac_instances | rejectattr('name', 'equalto', 'typed') | list
+     + [vmac_typed_instance | combine({
+          'builtin_checks': vmac_typed_instance.builtin_checks
+                            | combine({'dns_dig_type': 'BOGUSTYPE'})})] }}
+
 vmac_instances:
   - name: "vmac"
     interface: "eth0"
@@ -82,3 +98,42 @@ vmac_instances:
         - "touch /var/run/keepalived/preempt_master_action"
       backup: []
       fault: []
+
+  # Covers dns_dig_type. The name it digs publishes a TXT record and no A
+  # record, so a check that ignored the type would get an empty answer.
+  - name: "typed"
+    interface: "eth0"
+    router_id: 53
+    priority: "{{ 200 if 'node1' in inventory_hostname else 100 }}"
+    state: "BACKUP"
+    vip: "{{ vmac_net_prefix }}.252"
+    advert_int: 1
+    nopreempt: true
+    maint_file: "/var/cache/keepalived-typed-maint"
+    unicast_peers: "{{ vmac_peers }}"
+    # No check_script, deliberately: other tests stop the fixture resolver,
+    # and a tracked DNS check would fault this instance and move the VIPs
+    # those tests assert on.
+    builtin_checks:
+      dns_dig: true
+      dns_dig_host: "canary-check.molecule.test"
+      dns_dig_type: "TXT"
+      dns_dig_max_time: 0.5
+      http_health_checks:
+        - url: "http://health.molecule.invalid:8080/bounded"
+          resolve: "health.molecule.invalid:8080:127.0.0.1"
+          connect_timeout: 0.2
+          max_time: 0.5
+    # Carries the watchdog so the DEPLOY path renders at all -- and so the
+    # retirement checks become discriminating. With no instance declaring
+    # watchdog_services the desired set is empty, every existing artifact is
+    # retired, and "the retired one was removed" cannot be told apart from
+    # "everything is removed".
+    #
+    # settle 0 keeps the script's reconciliation wait out of the test's way;
+    # the tests invoke it directly rather than waiting for the timer.
+    watchdog_settle: 0
+    watchdog_services:
+      - name: "keepalived-watchdog-subject.service"
+        state_master: "active"
+        state_backup: "inactive"

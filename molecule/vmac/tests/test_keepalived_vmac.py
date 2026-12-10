@@ -1,8 +1,9 @@
 """Testinfra tests for the anxs-keepalived vmac scenario.
 
 The VIP here carries its own virtual MAC, refreshes its gratuitous ARP on a
-timer, has builtin checks and notify actions populated, and a second instance
-covers the nopreempt: false + preempt_delay path.
+timer, has builtin checks and notify actions populated, a second instance
+covers the nopreempt: false + preempt_delay path, and a third digs a record
+type other than A.
 
 Where it matters these tests ask the RUNNING DAEMON what it parsed, via its
 SIGUSR1 data dump, rather than grepping the file we just wrote: "the text is
@@ -10,6 +11,8 @@ in the config" and "keepalived accepted the directive" are different claims.
 """
 import re
 import time
+
+import pytest
 
 CONFIG = "/etc/keepalived/keepalived.conf"
 DATA_DUMP = "/tmp/keepalived.data"
@@ -21,20 +24,78 @@ PREEMPT = "preempt"
 VMAC_MAINT = "/var/cache/keepalived-vmac-maint"
 PREEMPT_MAINT = "/var/cache/keepalived-preempt-maint"
 
+VMAC_CHECK = "/etc/keepalived/check_builtin_vmac.sh"
+TYPED_CHECK = "/etc/keepalived/check_builtin_typed.sh"
+
+# The name instances.yml points dns_dig at, and the fixture resolver that
+# serves it. The record lives in its own conf-dir file so a test can take it
+# away without stopping the resolver.
+DNS_CHECK_HOST = "vip-check.molecule.test"
+DNS_SERVICE = "molecule-dns.service"
+DNS_RECORD = "/etc/dnsmasq.d/molecule-served.conf"
+DNS_RECORD_DISABLED = DNS_RECORD + ".disabled"
+
+# The name the typed instance digs, published as TXT and nothing else. Its own
+# conf-dir file again, so the TXT record can go away while the A name above
+# stays served.
+DNS_TXT_CHECK_HOST = "canary-check.molecule.test"
+DNS_TXT_RECORD = "/etc/dnsmasq.d/molecule-served-txt.conf"
+DNS_TXT_RECORD_DISABLED = DNS_TXT_RECORD + ".disabled"
+
 GARP_REFRESH = 7
 GARP_REFRESH_REPEAT = 2
 PREEMPT_DELAY = 5
 HIGH_PRIORITY = 200
 
-RENDERED_SCRIPTS = [
-    "/etc/keepalived/notify_vmac.sh",
-    "/etc/keepalived/notify_preempt.sh",
-    "/etc/keepalived/vmac_quiet_vmac.sh",
-    "/etc/keepalived/check_wrapper_vmac.sh",
-    "/etc/keepalived/check_wrapper_preempt.sh",
-    "/etc/keepalived/check_builtin_vmac.sh",
-    "/etc/keepalived/check_builtin_preempt.sh",
-]
+REQUIRED_SCRIPTS = (
+    "notify_vmac.sh",
+    "notify_preempt.sh",
+    "notify_typed.sh",
+    "vmac_quiet_vmac.sh",
+    "check_wrapper_vmac.sh",
+    "check_wrapper_preempt.sh",
+    "check_wrapper_typed.sh",
+    # Rendered unconditionally by tasks/scripts.yml, so it exists on every
+    # converged host in every scenario -- and was linted by nothing until
+    # 2026-12-03. Adding it required deleting a dead CONF_DIR assignment from
+    # its template, which was an unreferenced variable (SC2034).
+    "keepalived-status.sh",
+    "check_builtin_vmac.sh",
+    "check_builtin_preempt.sh",
+    "check_builtin_typed.sh",
+    "watchdog_typed.sh",
+)
+
+
+def _rendered_scripts(host):
+    """Every shell script the role put on this host, discovered not listed.
+
+    A hand-maintained list rots silently: a newly rendered script is never
+    linted while the list still reads as coverage. The watchdog scripts were
+    exactly that case -- no scenario declared watchdog_services, so they
+    were neither rendered nor missed.
+    """
+    found = host.run("ls -1 /etc/keepalived/*.sh")
+    if found.rc != 0:
+        return []
+    return sorted(
+        line.strip() for line in found.stdout.splitlines() if line.strip()
+    )
+
+
+def test_rendered_scripts_were_discovered(host):
+    """Guard the discovery, which would otherwise lint nothing and pass."""
+    scripts = _rendered_scripts(host)
+    assert scripts, (
+        "no /etc/keepalived/*.sh found -- either the role's script paths "
+        "moved or the discovery is broken, and this scenario is linting "
+        "nothing at all"
+    )
+    for required in REQUIRED_SCRIPTS:
+        assert any(s.endswith("/" + required) for s in scripts), (
+            f"{required} is not among the discovered scripts {scripts} -- "
+            "the role stopped rendering it, or it moved"
+        )
 
 
 def test_retired_watchdog_artifacts_are_removed(host):
@@ -50,6 +111,86 @@ def test_retired_watchdog_artifacts_are_removed(host):
         "systemctl is-enabled keepalived-watchdog@retired.timer"
     )
     assert enabled.rc != 0, "retired watchdog timer remains enabled"
+
+
+WATCHDOG_INSTANCE = "typed"
+WATCHDOG_SCRIPT = f"/etc/keepalived/watchdog_{WATCHDOG_INSTANCE}.sh"
+WATCHDOG_SERVICE = (
+    f"/etc/systemd/system/keepalived-watchdog@{WATCHDOG_INSTANCE}.service"
+)
+WATCHDOG_TIMER = (
+    f"/etc/systemd/system/keepalived-watchdog@{WATCHDOG_INSTANCE}.timer"
+)
+WATCHDOG_SUBJECT = "keepalived-watchdog-subject.service"
+
+
+def test_declared_watchdog_survives_the_same_retirement_sweep(host):
+    """Retirement is a sweep over everything matching the artifact globs.
+
+    With no instance declaring watchdog_services the desired set is empty,
+    so every artifact is retired and the removal checks above cannot tell
+    "the retired one went" from "all of them went". This is the other half.
+    """
+    for path in (WATCHDOG_SCRIPT, WATCHDOG_SERVICE, WATCHDOG_TIMER):
+        assert host.file(path).exists, f"{path} was swept with the retired set"
+
+    enabled = host.run(
+        "systemctl is-enabled keepalived-watchdog@%s.timer",
+        WATCHDOG_INSTANCE,
+    )
+    assert enabled.rc == 0, "declared watchdog timer was not enabled"
+
+
+def test_watchdog_service_executes_the_script_for_its_own_instance(host):
+    """A unit reconciling another instance's state is worse than none."""
+    service = host.file(WATCHDOG_SERVICE).content_string
+
+    assert WATCHDOG_SCRIPT in service, (
+        f"{WATCHDOG_SERVICE} does not execute {WATCHDOG_SCRIPT}"
+    )
+    for other in ("vmac", "preempt", "retired"):
+        assert f"watchdog_{other}.sh" not in service, (
+            f"{WATCHDOG_SERVICE} executes the {other} script"
+        )
+
+
+def test_watchdog_reconciles_the_subject_service_for_a_leader(host):
+    """Driven directly, not via the timer: a wall-clock wait on a timer
+    firing would pass or fail with system load rather than with the
+    script's behaviour."""
+    host.run("systemctl stop %s", WATCHDOG_SUBJECT)
+    host.run("rm -f /var/cache/keepalived-%s-maint", WATCHDOG_INSTANCE)
+    state = host.run(
+        "sh -c 'echo leader > " + STATE_DIR + "/%s'", WATCHDOG_INSTANCE
+    )
+    assert state.rc == 0, state.stderr
+
+    run = host.run(WATCHDOG_SCRIPT)
+    assert run.rc == 0, run.stderr
+    assert host.service(WATCHDOG_SUBJECT).is_running, (
+        "the watchdog did not start the subject service for a leader state"
+    )
+
+
+def test_watchdog_refuses_to_act_while_maintenance_is_declared(host):
+    """The guard that stops a watchdog fighting an operator who just
+    stopped something on purpose."""
+    host.run("systemctl stop %s", WATCHDOG_SUBJECT)
+    host.run(
+        "sh -c 'echo leader > " + STATE_DIR + "/%s'", WATCHDOG_INSTANCE
+    )
+    marker = host.run(
+        "touch /var/cache/keepalived-%s-maint", WATCHDOG_INSTANCE
+    )
+    assert marker.rc == 0, marker.stderr
+    try:
+        run = host.run(WATCHDOG_SCRIPT)
+        assert run.rc == 0, run.stderr
+        assert not host.service(WATCHDOG_SUBJECT).is_running, (
+            "the watchdog started a service while maintenance was declared"
+        )
+    finally:
+        host.run("rm -f /var/cache/keepalived-%s-maint", WATCHDOG_INSTANCE)
 
 
 # --- helpers -------------------------------------------------------------
@@ -164,6 +305,96 @@ def _dump_instance_block(dump, name):
     start = dump.index(marker) + len(marker)
     nxt = dump.find(" VRRP Instance = ", start)
     return dump[start:nxt if nxt != -1 else len(dump)]
+
+
+def _dig(host, name, qtype="A"):
+    """Query the fixture resolver directly: (dig exit status, answer)."""
+    result = host.run(
+        "dig +short -t %s +timeout=1 +tries=1 @127.0.0.1 %s", qtype, name
+    )
+    return result.rc, result.stdout.strip()
+
+
+def _wait_for_resolver(host, name, served, qtype="A", timeout=15):
+    """Wait until the resolver REPLIES, with or without an answer as asked.
+
+    `served` false is not "resolver down": it is a reply that carries no
+    answer, which is the state that tells an answer assertion apart from an
+    exit-status one.
+    """
+    for _ in range(timeout):
+        rc, answer = _dig(host, name, qtype)
+        if rc == 0 and bool(answer) == served:
+            return True
+        time.sleep(1)
+    return False
+
+
+def _rendered_dig_query(host, script):
+    """(record type, queried name) read out of a rendered built-in check.
+
+    Parsed from the dig invocation rather than matched as a substring, so a
+    type rendered against the wrong name cannot pass.
+    """
+    content = host.file(script).content_string
+    lines = [line for line in content.splitlines() if "dig +short" in line]
+    assert len(lines) == 1, \
+        "expected exactly one dig invocation in {}:\n{}".format(
+            script, content
+        )
+    match = re.search(r"-t\s+(\S+).*@127\.0\.0\.1\s+(\S+)", lines[0])
+    assert match, "cannot read a query type and name from: " + lines[0]
+    return match.group(1), match.group(2)
+
+
+def _journal(host, tag, since):
+    """Journal lines for a systemd-cat tag since a host-local timestamp."""
+    result = host.run("journalctl --no-pager -t %s --since %s", tag, since)
+    return result.stdout if result.rc == 0 else ""
+
+
+@pytest.fixture
+def resolver_without_the_check_record(host):
+    """Leave the fixture resolver RUNNING but with no record for the name.
+
+    Teardown lives in a fixture rather than a try/finally so a restore that
+    fails is reported as its own error instead of replacing the failure of
+    the test that used it.
+    """
+    host.run_expect([0], "mv %s %s", DNS_RECORD, DNS_RECORD_DISABLED)
+    host.run_expect([0], "systemctl restart %s", DNS_SERVICE)
+    yield
+    host.run_expect([0], "mv %s %s", DNS_RECORD_DISABLED, DNS_RECORD)
+    host.run_expect([0], "systemctl restart %s", DNS_SERVICE)
+    assert _wait_for_resolver(host, DNS_CHECK_HOST, served=True), \
+        "teardown left the fixture resolver not serving " + DNS_CHECK_HOST
+
+
+@pytest.fixture
+def resolver_without_the_txt_check_record(host):
+    """Leave the fixture resolver RUNNING but with no TXT record to serve.
+
+    Only the TXT record file moves, so the A name stays served and the
+    resolver keeps answering for the zone.
+    """
+    host.run_expect([0], "mv %s %s", DNS_TXT_RECORD, DNS_TXT_RECORD_DISABLED)
+    host.run_expect([0], "systemctl restart %s", DNS_SERVICE)
+    yield
+    host.run_expect([0], "mv %s %s", DNS_TXT_RECORD_DISABLED, DNS_TXT_RECORD)
+    host.run_expect([0], "systemctl restart %s", DNS_SERVICE)
+    assert _wait_for_resolver(
+        host, DNS_TXT_CHECK_HOST, served=True, qtype="TXT"
+    ), "teardown left the fixture resolver not serving " + DNS_TXT_CHECK_HOST
+
+
+@pytest.fixture
+def resolver_stopped(host):
+    """Stop the fixture resolver, so 127.0.0.1:53 refuses connections."""
+    host.run_expect([0], "systemctl stop %s", DNS_SERVICE)
+    yield
+    host.run_expect([0], "systemctl start %s", DNS_SERVICE)
+    assert _wait_for_resolver(host, DNS_CHECK_HOST, served=True), \
+        "teardown left the fixture resolver not serving " + DNS_CHECK_HOST
 
 
 # --- the config has to be acceptable to keepalived at all ----------------
@@ -359,12 +590,34 @@ def test_builtin_check_script_rendered(host):
     assert script.exists, "no builtin check script deployed for " + VMAC
     assert oct(script.mode) == "0o770"
     content = script.content_string
-    assert "vip-check.molecule.test" in content, \
+    assert DNS_CHECK_HOST in content, \
         "dns_dig_host did not render into the builtin check"
     assert "dig" in content, "dns_dig check did not render"
     assert "http://127.0.0.1:8080/health" in content, \
         "http_health_url did not render into the builtin check"
     assert "curl" in content, "http_health check did not render"
+
+
+def test_dns_check_renders_the_requested_record_type(host):
+    """Each instance's DNS check digs its own record type.
+
+    The types here are only load-bearing in company with the behavioural
+    tests below: the typed check passes against a name that has no A record,
+    which a wrong type could not do. The pair also shows the type is applied
+    per instance -- the instance that sets none keeps dig's own default.
+    """
+    typed = _rendered_dig_query(host, TYPED_CHECK)
+    vmac = _rendered_dig_query(host, VMAC_CHECK)
+    assert typed == ("TXT", DNS_TXT_CHECK_HOST), (
+        "the typed instance asked for TXT against {} and got {} rendered"
+        .format(DNS_TXT_CHECK_HOST, typed)
+    )
+    assert vmac == ("A", DNS_CHECK_HOST), (
+        "the instance that sets no dns_dig_type must still dig A against {}, "
+        "or the default changed under consumers who never set it: {}".format(
+            DNS_CHECK_HOST, vmac
+        )
+    )
 
 
 def test_builtin_check_runs_and_passes(host):
@@ -389,6 +642,191 @@ def test_each_builtin_http_dependency_gates_eligibility(host):
         )
     finally:
         host.run_expect([0], "mv %s %s", disabled, endpoint)
+
+
+def test_builtin_http_check_rejects_a_stalled_body_after_200(host):
+    host.run_expect([0], TYPED_CHECK)
+    marker = "/run/molecule-health-stall"
+    host.run_expect([0], "touch %s", marker)
+    try:
+        result = host.run("timeout 10s %s", TYPED_CHECK)
+        assert result.rc == 1, result.stdout + result.stderr
+        journal = host.check_output(
+            "journalctl --sync && journalctl -q -t keepalived_typed -n 1 -o cat"
+        )
+        assert "check=http result=failed reason=deadline" in journal
+        assert "url=http://health.molecule.invalid:8080/bounded" in journal
+        assert "status=200" in journal
+    finally:
+        host.run_expect([0], "rm -f %s", marker)
+
+
+def test_dns_check_passes_when_the_resolver_serves_the_name(host):
+    """The DNS subcheck passes against a resolver that answers for the name.
+
+    The vmac instance names no check_script, so this script is not tracked by
+    keepalived and running it by hand cannot disturb VRRP.
+    """
+    assert _wait_for_resolver(host, DNS_CHECK_HOST, served=True), (
+        "fixture resolver never answered for {} -- without the positive "
+        "direction the failure case below proves nothing".format(
+            DNS_CHECK_HOST
+        )
+    )
+    result = host.run(VMAC_CHECK)
+    assert result.rc == 0, (
+        "builtin check failed while {} resolves and the health endpoint is "
+        "up:\n{}{}".format(DNS_CHECK_HOST, result.stdout, result.stderr)
+    )
+
+
+def test_dns_check_fails_when_the_resolver_does_not_serve_the_name(
+        host, resolver_without_the_check_record):
+    """A resolver that REPLIES but has no record must fail the check.
+
+    dig exits 0 on NXDOMAIN, because getting a reply is all its exit status
+    reports. So a check built on that exit status passes here and says nothing
+    about whether the name resolved. The resolver stays up throughout -- the
+    dig below asserts that -- so an answer is the only difference between this
+    and the passing case above.
+    """
+    assert _wait_for_resolver(host, DNS_CHECK_HOST, served=False), (
+        "the fixture resolver did not come back answering with no record "
+        "for " + DNS_CHECK_HOST
+    )
+    rc, answer = _dig(host, DNS_CHECK_HOST)
+    assert rc == 0 and answer == "", (
+        "this case only means something while the resolver still REPLIES; a "
+        "resolver that was down would fail any check: dig rc={} answer={!r}"
+        .format(rc, answer)
+    )
+
+    since = host.check_output("date '+%Y-%m-%d %H:%M:%S'")
+    result = host.run(VMAC_CHECK)
+    assert result.rc == 1, (
+        "the builtin DNS check PASSED against a resolver holding no record "
+        "for {} -- it is asserting dig's exit status, which is 0 on NXDOMAIN, "
+        "rather than an answer:\n{}{}".format(
+            DNS_CHECK_HOST, result.stdout, result.stderr
+        )
+    )
+
+    # Probe first: if journald is not usable in this container, asserting on
+    # the check's log line would measure the journal rather than the check.
+    tag = "keepalived_" + VMAC
+    host.run("printf 'journal probe\\n' | systemd-cat -p info -t %s", tag)
+    time.sleep(1)
+    logged = _journal(host, tag, since)
+    if "journal probe" in logged:
+        assert "check=dns result=failed reason=no_answer" in logged
+        assert "name=" + DNS_CHECK_HOST in logged, (
+            "the check exited 1 without logging the DNS failure, so nothing "
+            "says WHICH subcheck faulted:\n" + logged
+        )
+
+
+def test_dns_check_fails_when_no_resolver_answers(host, resolver_stopped):
+    """An unreachable resolver fails the check as well.
+
+    dig reports "no servers could be reached" on STDOUT, so a check that
+    captured its output without discarding those diagnostic lines would read
+    them as an answer and pass with nothing listening at all.
+    """
+    rc, output = _dig(host, DNS_CHECK_HOST)
+    assert rc != 0, (
+        "the fixture resolver is still answering, so this case was never set "
+        "up: dig rc={} output={!r}".format(rc, output)
+    )
+    result = host.run(VMAC_CHECK)
+    assert result.rc == 1, (
+        "the builtin DNS check PASSED with nothing listening on "
+        "127.0.0.1:53:\n{}{}".format(result.stdout, result.stderr)
+    )
+
+
+def test_typed_dns_check_passes_against_a_txt_only_name(host):
+    """The falsification for dns_dig_type: a check that dug A cannot pass.
+
+    canary-check.molecule.test publishes a TXT record and no A record, and
+    the fixture resolver is authoritative for the zone with no forwarder, so
+    an A query for it gets a reply carrying no answer -- and the check fails
+    on an empty answer. A pass here can only mean -t TXT reached dig.
+
+    The typed instance names no check_script either, so running its script by
+    hand cannot disturb VRRP.
+    """
+    assert _wait_for_resolver(
+        host, DNS_TXT_CHECK_HOST, served=True, qtype="TXT"
+    ), (
+        "the fixture resolver never answered TXT for {} -- the check below "
+        "would then fail for want of a record rather than for the query "
+        "type".format(DNS_TXT_CHECK_HOST)
+    )
+    rc, answer = _dig(host, DNS_TXT_CHECK_HOST, "A")
+    assert rc == 0 and answer == "", (
+        "{} answers A as well, so a check that ignored dns_dig_type would "
+        "pass below too and this test would prove nothing: dig rc={} "
+        "answer={!r}".format(DNS_TXT_CHECK_HOST, rc, answer)
+    )
+
+    result = host.run(TYPED_CHECK)
+    assert result.rc == 0, (
+        "the typed built-in check FAILED while {} serves the TXT record it "
+        "asks for, so the check queried some other record type:\n{}{}".format(
+            DNS_TXT_CHECK_HOST, result.stdout, result.stderr
+        )
+    )
+
+
+def test_the_check_names_each_serve_exactly_one_record_type(host):
+    """Neither check name answers the other's record type.
+
+    The typed test above is a falsification only while this holds: if the TXT
+    name ever gained an A record, a role that ignored dns_dig_type would pass
+    it. This is what catches that.
+    """
+    for name, qtype in ((DNS_TXT_CHECK_HOST, "A"), (DNS_CHECK_HOST, "TXT")):
+        rc, answer = _dig(host, name, qtype)
+        assert rc == 0, (
+            "the fixture resolver did not reply to a {} query for {}, so an "
+            "empty answer could not tell a missing record from a missing "
+            "resolver: dig rc={}".format(qtype, name, rc)
+        )
+        assert answer == "", (
+            "{} now answers {} too -- the single-type fixture is what makes "
+            "the typed check a falsification, and this answer removes "
+            "it: {!r}".format(name, qtype, answer)
+        )
+
+
+def test_typed_dns_check_fails_when_the_txt_record_is_gone(
+        host, resolver_without_the_txt_check_record):
+    """A resolver that REPLIES but holds no TXT record must fail the check.
+
+    The resolver stays up throughout -- the dig below asserts that -- so the
+    missing answer is the only difference from the passing case above.
+    """
+    assert _wait_for_resolver(
+        host, DNS_TXT_CHECK_HOST, served=False, qtype="TXT"
+    ), (
+        "the fixture resolver did not come back answering with no TXT record "
+        "for " + DNS_TXT_CHECK_HOST
+    )
+    rc, answer = _dig(host, DNS_TXT_CHECK_HOST, "TXT")
+    assert rc == 0 and answer == "", (
+        "this case only means something while the resolver still REPLIES; a "
+        "resolver that was down would fail any check: dig rc={} answer={!r}"
+        .format(rc, answer)
+    )
+
+    result = host.run(TYPED_CHECK)
+    assert result.rc == 1, (
+        "the typed built-in check PASSED against a resolver holding no TXT "
+        "record for {} -- it is asserting dig's exit status, which is 0 on "
+        "NXDOMAIN, rather than an answer:\n{}{}".format(
+            DNS_TXT_CHECK_HOST, result.stdout, result.stderr
+        )
+    )
 
 
 def test_builtin_check_wired_as_tracked_script(host):
@@ -769,7 +1207,7 @@ def test_notify_master_action_executes(host):
 def test_shellcheck_rendered_scripts(host):
     """Every script this scenario renders passes shellcheck."""
     failures = []
-    for script in RENDERED_SCRIPTS:
+    for script in _rendered_scripts(host):
         assert host.file(script).exists, "missing rendered script " + script
         result = host.run("shellcheck -S warning " + script)
         if result.rc != 0:

@@ -108,6 +108,98 @@
           config_unchanged={{ conf_after.stat.checksum == conf_before.stat.checksum }}
           service_unchanged={{ svc_after.stdout == svc_before.stdout }}
 
+    # ---------- experiment 1b: a bad DNS record type must be refused ----------
+
+    # The role refuses an unknown dig record type before it renders anything,
+    # so an unchanged config file is not enough on its own to show the refusal
+    # happened -- it reads the same way if the check never ran. The rendered
+    # check script is read back too, and the message has to name the setting,
+    # so an unrelated role failure cannot be mistaken for the gate firing.
+    - name: "checksum the known-good config before the record-type attempt"
+      ansible.builtin.stat:
+        path: "/etc/keepalived/keepalived.conf"
+      register: dns_type_conf_before
+
+    - name: "attempt to converge an unknown dns_dig_type"
+      block:
+        - name: "re-run the role with a record type dig does not know"
+          ansible.builtin.include_role:
+            name: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') | basename }}"
+          vars:
+            keepalived_instances: "{{ vmac_bad_dns_type_instances }}"
+
+        - name: "the record-type gate did not fire"
+          ansible.builtin.set_fact:
+            dns_type_refused: false
+            dns_type_item_msgs: ""
+      rescue:
+        # The refusing task is a LOOPED assert, so its own msg is only "One or
+        # more items failed". The text naming the setting is on the per-item
+        # results underneath it.
+        - name: "the record-type gate fired"
+          ansible.builtin.set_fact:
+            dns_type_refused: true
+            dns_type_item_msgs: >-
+              {{ ansible_failed_result.results | default([])
+                 | selectattr('failed', 'defined')
+                 | selectattr('failed')
+                 | map(attribute='msg')
+                 | join(' / ') }}
+
+    - name: "the role must have refused the unknown record type"
+      ansible.builtin.assert:
+        that:
+          - dns_type_refused | bool
+        fail_msg: >-
+          VALIDATION GATE DID NOT FIRE: the role accepted a dns_dig_type that
+          is not a record type and carried on to render it into a dig command.
+        success_msg: "the role refused the unknown record type"
+
+    - name: "the refusal must name dns_dig_type, not be an unrelated failure"
+      ansible.builtin.assert:
+        that:
+          - "'dns_dig_type' in dns_type_item_msgs"
+        fail_msg: >-
+          the role failed for some reason other than the record-type gate.
+          item_messages={{ dns_type_item_msgs }}
+        success_msg: >-
+          the gate named what it refused: {{ dns_type_item_msgs | trim }}
+
+    - name: "re-checksum the config after the refused record-type run"
+      ansible.builtin.stat:
+        path: "/etc/keepalived/keepalived.conf"
+      register: dns_type_conf_after
+
+    - name: "the working config must survive the refused record type"
+      ansible.builtin.assert:
+        that:
+          - dns_type_conf_after.stat.checksum == dns_type_conf_before.stat.checksum
+        fail_msg: >-
+          the refused config REACHED DISK: checksum changed from
+          {{ dns_type_conf_before.stat.checksum }} to
+          {{ dns_type_conf_after.stat.checksum }}
+        success_msg: "the good config is still on disk, byte for byte"
+
+    - name: "read back the check script the refused instance would have rewritten"
+      ansible.builtin.slurp:
+        src: "/etc/keepalived/check_builtin_typed.sh"
+      register: dns_type_script_slurp
+
+    - name: "the refused record type must have reached no rendered script"
+      ansible.builtin.assert:
+        that:
+          - "'-t TXT ' in dns_type_script_text"
+          - "'BOGUSTYPE' not in dns_type_script_text"
+        fail_msg: >-
+          the refused record type reached a rendered artifact.
+          dig_line={{ dns_type_script_dig }}
+        success_msg: "the check script still digs TXT: {{ dns_type_script_dig }}"
+      vars:
+        dns_type_script_text: "{{ dns_type_script_slurp.content | b64decode }}"
+        dns_type_script_dig: >-
+          {{ (dns_type_script_slurp.content | b64decode).splitlines()
+             | select('search', 'dig') | join(' ') | trim }}
+
     # ---------- experiment 2: single-node restart blast radius ----------
 
     # Restarting the node that does NOT hold the VIP should cost nothing.
