@@ -35,6 +35,17 @@ vmac_bad_dns_type_instances: >-
           'builtin_checks': vmac_typed_instance.builtin_checks
                             | combine({'dns_dig_type': 'BOGUSTYPE'})})] }}
 
+# Instances whose built-in checks are rendered but not named in check_script,
+# derived so that wiring one of them up changes what side_effect.yml's
+# untracked-builtin experiment expects to see refused. No instance here sets
+# check_script to an empty string, so "declared" and "non-empty" coincide.
+vmac_untracked_builtin_names: >-
+  {{ vmac_instances
+     | selectattr('builtin_checks', 'defined')
+     | selectattr('builtin_checks')
+     | rejectattr('check_script', 'defined')
+     | map(attribute='name') | list }}
+
 vmac_instances:
   - name: "vmac"
     interface: "eth0"
