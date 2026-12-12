@@ -200,6 +200,95 @@
           {{ (dns_type_script_slurp.content | b64decode).splitlines()
              | select('search', 'dig') | join(' ') | trim }}
 
+    # ---------- experiment 1c: an untracked built-in check must be refused ----------
+
+    # keepalived executes only the script named by check_script, so an instance
+    # declaring builtin_checks without one renders a check that never runs.
+    # This scenario converges with keepalived_require_builtin_checks_pass off,
+    # which is the shape where that is allowed; turning it on is the operator
+    # saying these checks gate VRRP, and then it must be refused. The refusal
+    # has to arrive before anything is rendered or restarted, so the config is
+    # re-checksummed afterwards.
+    - name: "checksum the known-good config before the untracked-builtin attempt"
+      ansible.builtin.stat:
+        path: "/etc/keepalived/keepalived.conf"
+      register: untracked_conf_before
+
+    - name: "the fixture must still declare an untracked built-in check"
+      ansible.builtin.assert:
+        that:
+          - vmac_untracked_builtin_names | length > 0
+        fail_msg: >-
+          every instance in this scenario now names its built-in check in
+          check_script, so the refusal below could not fire for the reason
+          this experiment is about.
+        success_msg: >-
+          untracked built-in checks on:
+          {{ vmac_untracked_builtin_names | join(', ') }}
+
+    - name: "attempt to converge untracked built-in checks as gating checks"
+      block:
+        - name: "re-run the role requiring built-in checks to pass"
+          ansible.builtin.include_role:
+            name: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') | basename }}"
+          vars:
+            keepalived_instances: "{{ vmac_instances }}"
+            keepalived_require_builtin_checks_pass: true
+
+        - name: "the tracking gate did not fire"
+          ansible.builtin.set_fact:
+            untracked_refused: false
+            untracked_item_msgs: ""
+      rescue:
+        # Looped assert, so its own msg is only "One or more items failed";
+        # the text naming each instance is on the per-item results.
+        - name: "the tracking gate fired"
+          ansible.builtin.set_fact:
+            untracked_refused: true
+            untracked_item_msgs: >-
+              {{ ansible_failed_result.results | default([])
+                 | selectattr('failed', 'defined')
+                 | selectattr('failed')
+                 | map(attribute='msg')
+                 | join(' / ') }}
+
+    - name: "the role must have refused the untracked built-in checks"
+      ansible.builtin.assert:
+        that:
+          - untracked_refused | bool
+        fail_msg: >-
+          VALIDATION GATE DID NOT FIRE: the role was told built-in checks must
+          pass and accepted instances whose checks keepalived never executes.
+        success_msg: "the role refused the untracked built-in checks"
+
+    - name: "the refusal must name check_script and every untracked instance"
+      ansible.builtin.assert:
+        that:
+          - "'check_script' in untracked_item_msgs"
+          - vmac_untracked_builtin_names
+            | reject('in', untracked_item_msgs) | list | length == 0
+        fail_msg: >-
+          the role failed for some reason other than the tracking gate.
+          expected={{ vmac_untracked_builtin_names | join(', ') }}
+          item_messages={{ untracked_item_msgs }}
+        success_msg: >-
+          the gate named what it refused: {{ untracked_item_msgs | trim }}
+
+    - name: "re-checksum the config after the refused untracked-builtin run"
+      ansible.builtin.stat:
+        path: "/etc/keepalived/keepalived.conf"
+      register: untracked_conf_after
+
+    - name: "the working config must survive the refused run"
+      ansible.builtin.assert:
+        that:
+          - untracked_conf_after.stat.checksum == untracked_conf_before.stat.checksum
+        fail_msg: >-
+          the refused run REACHED DISK: checksum changed from
+          {{ untracked_conf_before.stat.checksum }} to
+          {{ untracked_conf_after.stat.checksum }}
+        success_msg: "the good config is still on disk, byte for byte"
+
     # ---------- experiment 2: single-node restart blast radius ----------
 
     # Restarting the node that does NOT hold the VIP should cost nothing.
