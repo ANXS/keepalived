@@ -72,6 +72,25 @@
   loop_control:
     label: "check_builtin_{{ item.0.name }}.sh"
 
+# Rendering a built-in without tracking it is legitimate on its own, so this
+# is gated like the exit-code assert below: the switch is where an operator
+# states these checks gate VRRP, and an unexecuted check can never pass.
+- name: "Verify | Require built-in checks to be tracked by keepalived"
+  ansible.builtin.assert:
+    that:
+      - (item.check_script | default('')) | length > 0
+    fail_msg: >-
+      instance {{ item.name }} declares builtin_checks
+      ({{ item.builtin_checks | list | sort | join(', ') }}) but sets no
+      check_script, so check_builtin_{{ item.name }}.sh is rendered and never
+      executed: keepalived tracks no check for this instance, and the VIP
+      cannot fail over on one. Set check_script to
+      {{ keepalived_conf_dir }}/check_builtin_{{ item.name }}.sh.
+  loop: "{{ _keepalived_builtin_instances }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: keepalived_require_builtin_checks_pass | bool
+
 - name: "Verify | Require built-in checks to pass"
   ansible.builtin.assert:
     that:
